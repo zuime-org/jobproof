@@ -1,0 +1,171 @@
+name: iOS Build
+
+# Manual only: macOS runners are expensive/slow. Run from
+# Actions -> iOS Build -> Run workflow when iOS needs checking.
+# Android build is separate (android-build.yml).
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: JS syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # Extract inline <script> blocks (no src=) from www/index.html
+      # and syntax-check each with node --check. Also checks any
+      # standalone .js files under www/ if they appear later.
+      - name: Check inline JS syntax
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys, tempfile
+          html = pathlib.Path("www/index.html").read_text(encoding="utf-8")
+          blocks = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, re.S | re.I)
+          if not blocks:
+              sys.exit("no inline script blocks found in www/index.html")
+          failed = False
+          for i, code in enumerate(blocks):
+              with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+                  f.write(code)
+                  path = f.name
+              r = subprocess.run(["node", "--check", path], capture_output=True, text=True)
+              print(f"inline script #{i}: {'ok' if r.returncode == 0 else 'FAIL'}")
+              if r.returncode != 0:
+                  print(r.stderr)
+                  failed = True
+          for js in pathlib.Path("www").rglob("*.js"):
+              r = subprocess.run(["node", "--check", str(js)], capture_output=True, text=True)
+              print(f"{js}: {'ok' if r.returncode == 0 else 'FAIL'}")
+              if r.returncode != 0:
+                  print(r.stderr)
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PY
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check capacitor config syntax
+        run: npx tsc --noEmit --skipLibCheck --module esnext --target es2022 --moduleResolution bundler capacitor.config.ts
+
+  ios:
+    name: iOS unsigned build
+    needs: check
+    runs-on: macos-latest
+    env:
+      APP_SLUG: jobproof
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Apps with vendored native plugin JS bridges (www/vendor/,
+      # single-file page, no bundler) get them refreshed from
+      # node_modules so copies match installed plugins.
+      # No-op for apps without www/vendor.
+      - name: Refresh vendored native plugin bridges (if present)
+        run: |
+          if [ -d www/vendor ]; then
+            cp node_modules/@capacitor/core/dist/capacitor.js www/vendor/capacitor.js
+            if [ -d node_modules/@capacitor-community/speech-recognition ]; then
+              cp node_modules/@capacitor-community/speech-recognition/dist/plugin.js www/vendor/speech-recognition.js
+            fi
+            if [ -d node_modules/@capgo/capacitor-document-scanner ]; then
+              cp node_modules/@capgo/capacitor-document-scanner/dist/plugin.js www/vendor/document-scanner.js
+            fi
+            if [ -d node_modules/@capgo/capacitor-ocr ]; then
+              cp node_modules/@capgo/capacitor-ocr/dist/plugin.js www/vendor/ocr.js
+            fi
+            perl -pi -e 's{^//# sourceMappingURL=.*$}{}m' www/vendor/*.js
+            ls -l www/vendor
+          fi
+
+      - name: Add iOS platform if missing
+        run: |
+          if [ ! -d ios ]; then
+            npx cap add ios
+          fi
+
+      - name: Sync web assets
+        run: npx cap sync ios
+
+      # App icon source is resources/icon.png.b64 (base64 text because
+      # the GitHub connector cannot push PNGs). Decode + generate sizes.
+      - name: Generate app icons
+        run: |
+          if [ -f resources/icon.png.b64 ]; then
+            python3 -c "import base64,pathlib; pathlib.Path('resources/icon.png').write_bytes(base64.b64decode(pathlib.Path('resources/icon.png.b64').read_text()))"
+            npx --yes @capacitor/assets@3.0.5 generate --ios
+          fi
+
+      # JobProof uses the camera/photo picker for job photos and
+      # optional GPS stamps. iOS crashes/rejects without usage strings.
+      - name: Add iOS privacy usage descriptions
+        run: |
+          PLIST=ios/App/App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Take job-site photos for your evidence book.'" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription 'Take job-site photos for your evidence book.'" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'Add existing job-site photos to a job.'" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryUsageDescription 'Add existing job-site photos to a job.'" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string 'Optionally stamp photo location when you enable GPS in Settings.'" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSLocationWhenInUseUsageDescription 'Optionally stamp photo location when you enable GPS in Settings.'" "$PLIST"
+          grep -A1 UsageDescription "$PLIST"
+
+      - name: Verify native ASR plugin registered (iOS, if used)
+        run: |
+          if [ -d node_modules/@capacitor-community/speech-recognition ]; then
+            grep -q CapacitorCommunitySpeechRecognition ios/App/CapApp-SPM/Package.swift
+            grep -i speech ios/App/CapApp-SPM/Package.swift
+          fi
+
+      - name: Verify scanner/OCR plugins registered (iOS, if used)
+        run: |
+          if [ -d node_modules/@capgo/capacitor-document-scanner ]; then
+            grep -q CapgoCapacitorDocumentScanner ios/App/CapApp-SPM/Package.swift
+          fi
+          if [ -d node_modules/@capgo/capacitor-ocr ]; then
+            grep -q CapgoCapacitorOcr ios/App/CapApp-SPM/Package.swift
+            grep -i capgo ios/App/CapApp-SPM/Package.swift
+          fi
+
+      - name: Verify PhotoLibrary plugin registered (iOS, if used)
+        run: |
+          if [ -d plugins/photo-library ]; then
+            grep -q PhotoLibrary ios/App/CapApp-SPM/Package.swift
+            grep -i photolibrary ios/App/CapApp-SPM/Package.swift
+          fi
+
+      - name: Build unsigned .app
+        run: |
+          xcodebuild \
+            -workspace ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphoneos \
+            -derivedDataPath build/ios \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package .app
+        run: |
+          cd build/ios/Build/Products/Debug-iphoneos
+          zip -r "$GITHUB_WORKSPACE/${APP_SLUG}-ios-unsigned.zip" App.app
+
+      - name: Upload iOS build
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobproof-ios-unsigned
+          path: jobproof-ios-unsigned.zip
+          if-no-files-found: error

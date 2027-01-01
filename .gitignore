@@ -1,0 +1,7 @@
+node_modules/
+android/
+ios/
+.DS_Store
+resources/icon.png
+test/out*.pdf
+test/out.zip

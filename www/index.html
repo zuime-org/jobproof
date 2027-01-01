@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>JobProof — Contractor Photo Reports</title>
+<style>
+:root{--ink:#17202a;--mut:#68707a;--acc:#0b6e4f;--acc2:#095c42;--bg:#f4f2ee;--card:#fff;--line:#e3ded4;--warn:#b3261e;--amber:#f5a623}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);font-size:16px}
+header{position:sticky;top:0;z-index:20;background:var(--ink);color:#fff;padding:calc(env(safe-area-inset-top) + 10px) 14px 10px;display:flex;align-items:center;gap:10px}
+header h1{font-size:19px;margin:0;flex:1}
+header .sub{font-size:11px;color:#c8cfd6}
+button{font:inherit;border:1px solid var(--line);background:var(--card);border-radius:10px;padding:9px 13px;cursor:pointer}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button.primary:active{background:var(--acc2)}
+button.ghost{background:transparent;color:#fff;border-color:#46525e;padding:6px 10px;font-size:13px}
+button.danger{color:var(--warn);border-color:#ecc9c6}
+button:disabled{opacity:.5}
+main{max-width:760px;margin:0 auto;padding:14px 14px 90px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.grow{flex:1}
+.mut{color:var(--mut);font-size:13px}
+input[type=text],input[type=search],select,textarea{font:inherit;width:100%;padding:10px;border:1px solid var(--line);border-radius:10px;background:#fff}
+label.f{display:block;margin:10px 0 4px;font-size:13px;color:var(--mut)}
+.job{cursor:pointer}
+.job h3{margin:0 0 2px;font-size:17px}
+.badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:#e7f2ec;color:var(--acc2);font-weight:600}
+.badge.done{background:#eceff2;color:var(--mut)}
+.badge.free{background:#fdf0d8;color:#8a5a00}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:8px;margin-top:8px}
+.thumb{position:relative;border-radius:10px;overflow:hidden;background:#ddd;aspect-ratio:1;cursor:pointer}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb .ts{position:absolute;left:0;right:0;bottom:0;background:rgba(0,0,0,.55);color:#fff;font-size:10px;padding:2px 5px}
+.thumb .dot{position:absolute;top:5px;right:5px;width:9px;height:9px;border-radius:99px;background:var(--amber);border:1.5px solid #fff}
+h2.sec{font-size:16px;margin:18px 0 4px;display:flex;align-items:center;gap:8px}
+h2.sec .grow{flex:1}
+.fab{position:fixed;right:16px;bottom:calc(env(safe-area-inset-bottom) + 16px);z-index:20;background:var(--acc);color:#fff;border:none;border-radius:99px;padding:15px 20px;font-weight:700;box-shadow:0 6px 18px rgba(0,0,0,.25)}
+.modal{position:fixed;inset:0;background:rgba(10,14,18,.55);z-index:40;display:none;align-items:flex-end;justify-content:center}
+.modal.open{display:flex}
+.sheet{background:#fff;width:100%;max-width:760px;max-height:92vh;overflow:auto;border-radius:18px 18px 0 0;padding:16px}
+.sheet h2{margin:2px 0 8px;font-size:18px}
+#toast{position:fixed;left:50%;transform:translateX(-50%);bottom:86px;background:var(--ink);color:#fff;padding:10px 16px;border-radius:99px;font-size:14px;z-index:60;display:none;max-width:92vw;text-align:center}
+#toast.err{background:var(--warn)}
+canvas.pad{width:100%;height:200px;background:#fff;border:1.5px dashed #bbb;border-radius:12px;touch-action:none}
+#annoWrap{position:relative;background:#111;border-radius:12px;overflow:hidden;touch-action:none}
+#annoWrap img{width:100%;display:block}
+#annoCv{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+.seg{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.seg button{flex:1;border:none;border-radius:0;background:#fff;padding:9px 4px;font-size:14px}
+.seg button.on{background:var(--acc);color:#fff;font-weight:600}
+.empty{text-align:center;color:var(--mut);padding:34px 12px}
+.switch{display:flex;align-items:center;gap:10px;padding:8px 0}
+.switch input{width:20px;height:20px}
+hr{border:none;border-top:1px solid var(--line);margin:14px 0}
+.price{font-size:26px;font-weight:800}
+ul.tick{margin:8px 0;padding-left:20px;line-height:1.7}
+</style>
+</head>
+<body>
+<header>
+  <div class="grow"><h1>JobProof</h1><div class="sub" data-i="tagline">Job photo evidence &amp; client reports</div></div>
+  <button class="ghost" id="langBtn">中文</button>
+  <button class="ghost" id="setBtn" data-i="settings">Settings</button>
+</header>
+<main id="app"></main>
+<button class="fab" id="fab"></button>
+<div id="toast"></div>
+
+<!-- generic sheet -->
+<div class="modal" id="sheetModal"><div class="sheet" id="sheetBody"></div></div>
+
+<!-- paywall -->
+<div class="modal" id="payModal"><div class="sheet">
+  <h2 data-i="payTitle">Unlock JobProof</h2>
+  <p class="mut" data-i="payBody">Free version keeps up to 3 jobs. One payment unlocks everything, forever — no subscription, no account.</p>
+  <ul class="tick">
+    <li data-i="payF1">Unlimited jobs</li>
+    <li data-i="payF2">Your company name &amp; logo on PDF reports</li>
+    <li data-i="payF3">All future updates included</li>
+  </ul>
+  <p class="price" id="payPrice">$24.99</p>
+  <div class="row">
+    <button id="payRestore" data-i="restore">Restore purchase</button>
+    <button id="payUpgrade" class="primary grow" data-i="unlock">Unlock</button>
+  </div>
+  <p class="mut" style="margin-top:10px"><button id="payClose" data-i="later">Maybe later</button></p>
+</div></div>
+
+<input type="file" id="camInput" accept="image/*" capture="environment" hidden>
+<input type="file" id="galInput" accept="image/*" multiple hidden>
+<input type="file" id="logoInput" accept="image/*" hidden>
+<input type="file" id="importInput" accept="application/json,.json" hidden>
+
+<script src="vendor/pdf-lib.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

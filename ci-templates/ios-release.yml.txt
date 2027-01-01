@@ -1,0 +1,233 @@
+name: iOS Release
+
+# iOS-only release: signed IPA -> TestFlight.
+# Trigger: push tag ios-v* (e.g. ios-v1.0.1), or manual
+# dispatch with that tag. Does NOT run Android.
+# Android release is separate: android-release.yml, tag android-v*.
+# Signing secrets: zuime-org organization secrets
+# (APP_STORE_CONNECT_* / APPLE_TEAM_ID, cloud automatic signing).
+on:
+  push:
+    tags:
+      - "ios-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. ios-v1.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  ios:
+    name: iOS signed IPA + TestFlight (unsigned fallback)
+    runs-on: macos-latest
+    env:
+      APP_SLUG: jobproof
+      APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+      APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+      APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Apps with vendored native plugin JS bridges (www/vendor/,
+      # single-file page, no bundler) get them refreshed from
+      # node_modules so copies match installed plugins.
+      # No-op for apps without www/vendor.
+      - name: Refresh vendored native plugin bridges (if present)
+        run: |
+          if [ -d www/vendor ]; then
+            cp node_modules/@capacitor/core/dist/capacitor.js www/vendor/capacitor.js
+            if [ -d node_modules/@capacitor-community/speech-recognition ]; then
+              cp node_modules/@capacitor-community/speech-recognition/dist/plugin.js www/vendor/speech-recognition.js
+            fi
+            if [ -d node_modules/@capgo/capacitor-document-scanner ]; then
+              cp node_modules/@capgo/capacitor-document-scanner/dist/plugin.js www/vendor/document-scanner.js
+            fi
+            if [ -d node_modules/@capgo/capacitor-ocr ]; then
+              cp node_modules/@capgo/capacitor-ocr/dist/plugin.js www/vendor/ocr.js
+            fi
+            perl -pi -e 's{^//# sourceMappingURL=.*$}{}m' www/vendor/*.js
+            ls -l www/vendor
+          fi
+
+      - name: Add iOS platform if missing
+        run: |
+          if [ ! -d ios ]; then
+            npx cap add ios
+          fi
+
+      - name: Sync web assets
+        run: npx cap sync ios
+
+      # App icon source is resources/icon.png.b64 (base64 text because
+      # the GitHub connector cannot push PNGs). Decode + generate sizes.
+      - name: Generate app icons
+        run: |
+          if [ -f resources/icon.png.b64 ]; then
+            python3 -c "import base64,pathlib; pathlib.Path('resources/icon.png').write_bytes(base64.b64decode(pathlib.Path('resources/icon.png.b64').read_text()))"
+            npx --yes @capacitor/assets@3.0.5 generate --ios
+          fi
+
+      # JobProof uses the camera/photo picker for job photos and
+      # optional GPS stamps. iOS crashes/rejects without usage strings.
+      - name: Add iOS privacy usage descriptions
+        run: |
+          PLIST=ios/App/App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Take job-site photos for your evidence book.'" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription 'Take job-site photos for your evidence book.'" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'Add existing job-site photos to a job.'" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryUsageDescription 'Add existing job-site photos to a job.'" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string 'Optionally stamp photo location when you enable GPS in Settings.'" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSLocationWhenInUseUsageDescription 'Optionally stamp photo location when you enable GPS in Settings.'" "$PLIST"
+          grep -A1 UsageDescription "$PLIST"
+
+      - name: Verify native ASR plugin registered (iOS, if used)
+        run: |
+          if [ -d node_modules/@capacitor-community/speech-recognition ]; then
+            grep -q CapacitorCommunitySpeechRecognition ios/App/CapApp-SPM/Package.swift
+            grep -i speech ios/App/CapApp-SPM/Package.swift
+          fi
+
+      - name: Verify scanner/OCR plugins registered (iOS, if used)
+        run: |
+          if [ -d node_modules/@capgo/capacitor-document-scanner ]; then
+            grep -q CapgoCapacitorDocumentScanner ios/App/CapApp-SPM/Package.swift
+          fi
+          if [ -d node_modules/@capgo/capacitor-ocr ]; then
+            grep -q CapgoCapacitorOcr ios/App/CapApp-SPM/Package.swift
+            grep -i capgo ios/App/CapApp-SPM/Package.swift
+          fi
+
+      - name: Verify PhotoLibrary plugin registered (iOS, if used)
+        run: |
+          if [ -d plugins/photo-library ]; then
+            grep -q PhotoLibrary ios/App/CapApp-SPM/Package.swift
+            grep -i photolibrary ios/App/CapApp-SPM/Package.swift
+          fi
+
+      - name: Prepare App Store Connect API key
+        if: env.APP_STORE_CONNECT_API_KEY != ''
+        run: |
+          mkdir -p ~/private_keys
+          KEY_PATH="$HOME/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          if printf '%s' "$APP_STORE_CONNECT_API_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "$APP_STORE_CONNECT_API_KEY" > "$KEY_PATH"
+          else
+            printf '%s' "$APP_STORE_CONNECT_API_KEY" | base64 -d > "$KEY_PATH"
+          fi
+          chmod 600 "$KEY_PATH"
+          grep -q "BEGIN PRIVATE KEY" "$KEY_PATH" || { echo "ASC key secret is neither PEM nor base64 .p8"; exit 1; }
+          echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      # Cloud automatic signing: Xcode creates/downloads the
+      # distribution certificate + provisioning profile via the
+      # ASC API key (-allowProvisioningUpdates). No .p12 or
+      # .mobileprovision secrets needed, no local Mac needed.
+      # Requires: ASC API key role App Manager or Admin, and an
+      # app record with bundle id (caller package_name) already
+      # created in App Store Connect (one-time, web UI).
+      - name: Archive signed (cloud automatic signing)
+        if: env.APP_STORE_CONNECT_API_KEY != ''
+        run: |
+          xcodebuild             -workspace ios/App/App.xcworkspace             -scheme App             -configuration Release             -sdk iphoneos             -destination "generic/platform=iOS"             -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             -allowProvisioningUpdates             -authenticationKeyPath "$ASC_KEY_PATH"             -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID"             -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"             DEVELOPMENT_TEAM="$APPLE_TEAM_ID"             CODE_SIGN_STYLE=Automatic             CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"             archive
+
+      - name: Export signed IPA
+        if: env.APP_STORE_CONNECT_API_KEY != ''
+        run: |
+          cat > /tmp/ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>stripSwiftSymbols</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive             -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             -exportPath build/export             -exportOptionsPlist /tmp/ExportOptions.plist             -allowProvisioningUpdates             -authenticationKeyPath "$ASC_KEY_PATH"             -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID"             -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+          mkdir -p dist
+          cp build/export/*.ipa "dist/${APP_SLUG}-${GITHUB_REF_NAME}.ipa"
+          ls -lh dist
+
+      - name: Upload to TestFlight
+        if: env.APP_STORE_CONNECT_API_KEY != ''
+        run: |
+          xcrun altool --upload-app             -f "dist/${APP_SLUG}-${GITHUB_REF_NAME}.ipa"             --type ios             --apiKey "$APP_STORE_CONNECT_KEY_ID"             --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+
+      # Fallback when ASC secrets are absent: unsigned archive,
+      # proves Release config compiles. Not installable.
+      - name: Archive unsigned (fallback, no ASC secrets)
+        if: env.APP_STORE_CONNECT_API_KEY == ''
+        run: |
+          xcodebuild             -workspace ios/App/App.xcworkspace             -scheme App             -configuration Release             -sdk iphoneos             -destination "generic/platform=iOS"             -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO             archive
+          mkdir -p dist
+          ditto -c -k --keepParent             "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             "dist/${APP_SLUG}-${GITHUB_REF_NAME}-ios-unsigned.zip"
+          ls -lh dist
+
+      - name: Clean up API key
+        if: always()
+        run: rm -f ~/private_keys/AuthKey_*.p8
+
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobproof-ios-release
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release with artifacts
+        env:
+          APP_DISPLAY_NAME: JobProof
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ls -lh dist
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$APP_DISPLAY_NAME $TAG" \
+            --notes "iOS IPA (TestFlight) when signing secrets are configured; unsigned fallback otherwise." \
+            --verify-tag || \
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+
+# ------------------------------------------------------------------
+# Signing secrets (Settings -> Secrets and variables -> Actions):
+#
+# Android: ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD /
+#   ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD /
+#   PLAY_STORE_SERVICE_ACCOUNT_JSON (Play internal upload)
+#
+# iOS (configured): APP_STORE_CONNECT_API_KEY (.p8 PEM or base64) /
+#   APP_STORE_CONNECT_ISSUER_ID / APP_STORE_CONNECT_KEY_ID /
+#   APPLE_TEAM_ID. Cloud automatic signing creates the distribution
+#   certificate + provisioning profile; no .p12/.mobileprovision
+#   and no local Mac needed (owner is on Windows).
+#   One-time prerequisites in App Store Connect web UI:
+#   - API key role must be App Manager or Admin
+#   - App record created with bundle id (caller package_name)
+#   - Paid/free agreements accepted; IAP created for $14.99 unlock
+# ------------------------------------------------------------------

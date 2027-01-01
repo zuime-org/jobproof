@@ -1,0 +1,239 @@
+name: Android Release
+
+# Android-only release: signed AAB -> Play internal draft.
+# Trigger: push tag android-v* (e.g. android-v1.0.1), or manual
+# dispatch with that tag. Does NOT run iOS/macOS.
+# iOS release is separate: ios-release.yml, tag ios-v*.
+# Signing secrets: zuime-org organization secrets
+# (ANDROID_KEYSTORE_* / PLAY_STORE_SERVICE_ACCOUNT_JSON).
+on:
+  push:
+    tags:
+      - "android-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. android-v1.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    name: Android release AAB (unsigned unless secrets set)
+    runs-on: ubuntu-latest
+    env:
+      APP_SLUG: jobproof
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      PLAY_STORE_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_STORE_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Apps with vendored native plugin JS bridges (www/vendor/,
+      # single-file page, no bundler) get them refreshed from
+      # node_modules so copies match installed plugins.
+      # No-op for apps without www/vendor.
+      - name: Refresh vendored native plugin bridges (if present)
+        run: |
+          if [ -d www/vendor ]; then
+            cp node_modules/@capacitor/core/dist/capacitor.js www/vendor/capacitor.js
+            if [ -d node_modules/@capacitor-community/speech-recognition ]; then
+              cp node_modules/@capacitor-community/speech-recognition/dist/plugin.js www/vendor/speech-recognition.js
+            fi
+            if [ -d node_modules/@capgo/capacitor-document-scanner ]; then
+              cp node_modules/@capgo/capacitor-document-scanner/dist/plugin.js www/vendor/document-scanner.js
+            fi
+            if [ -d node_modules/@capgo/capacitor-ocr ]; then
+              cp node_modules/@capgo/capacitor-ocr/dist/plugin.js www/vendor/ocr.js
+            fi
+            perl -pi -e 's{^//# sourceMappingURL=.*$}{}m' www/vendor/*.js
+            ls -l www/vendor
+          fi
+
+      - name: Add Android platform if missing
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+
+      - name: Sync web assets
+        run: npx cap sync android
+
+      # App icon source is resources/icon.png.b64 (base64 text because
+      # the GitHub connector cannot push PNGs). Decode + generate sizes.
+      - name: Generate app icons
+        run: |
+          if [ -f resources/icon.png.b64 ]; then
+            python3 -c "import base64,pathlib; pathlib.Path('resources/icon.png').write_bytes(base64.b64decode(pathlib.Path('resources/icon.png.b64').read_text()))"
+            npx --yes @capacitor/assets@3.0.5 generate --android
+          fi
+
+      # Optional GPS photo stamps (off by default in app Settings).
+      # Camera/gallery go through the system picker, no CAMERA permission.
+      - name: Add location permissions (optional GPS stamps)
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          grep -q 'ACCESS_FINE_LOCATION' "$M" || \
+            perl -pi -e 's{(<uses-permission android:name="android.permission.INTERNET" />)}{$1\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />}' "$M"
+          grep LOCATION "$M"
+
+      - name: Add Play Billing permission (if IAP plugin used)
+        run: |
+          if [ -d node_modules/@capgo/native-purchases ]; then
+            grep -q NativePurchases android/app/src/main/assets/capacitor.plugins.json
+            M=android/app/src/main/AndroidManifest.xml
+            grep -q 'com.android.vending.BILLING' "$M" || \
+              perl -pi -e 's{(<uses-permission android:name="android.permission.INTERNET" />)}{$1\n    <uses-permission android:name="com.android.vending.BILLING" />}' "$M"
+            grep BILLING "$M"
+          fi
+
+      # Fail loudly if the native ASR plugin did not register;
+      # otherwise the app silently falls back to WebView speech
+      # recognition, which does not work on device.
+      - name: Verify native ASR plugin registered (Android, if used)
+        run: |
+          if [ -d node_modules/@capacitor-community/speech-recognition ]; then
+            grep -q SpeechRecognition android/app/src/main/assets/capacitor.plugins.json
+            cat android/app/src/main/assets/capacitor.plugins.json
+          fi
+
+      - name: Verify scanner/OCR plugins registered (Android, if used)
+        run: |
+          if [ -d node_modules/@capgo/capacitor-document-scanner ]; then
+            grep -q DocumentScanner android/app/src/main/assets/capacitor.plugins.json
+          fi
+          if [ -d node_modules/@capgo/capacitor-ocr ]; then
+            grep -q '"Ocr"' android/app/src/main/assets/capacitor.plugins.json
+            cat android/app/src/main/assets/capacitor.plugins.json
+          fi
+
+      - name: Verify PhotoLibrary plugin registered (Android, if used)
+        run: |
+          if [ -d plugins/photo-library ]; then
+            grep -q PhotoLibraryPlugin android/app/src/main/assets/capacitor.plugins.json
+            cat android/app/src/main/assets/capacitor.plugins.json
+          fi
+
+      - name: Set Android version (name from tag, code from run number)
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          VER="${TAG#android-v}"
+          # Play already has versionCode 1 (Capacitor default), so the
+          # code must increase every release. github.run_number is
+          # monotonic for this workflow; versionName still from tag.
+          VC="$RUN_NUMBER"
+          echo "versionName=$VER versionCode=$VC"
+          sed -i -E "s/versionCode [0-9]+/versionCode $VC/" android/app/build.gradle
+          sed -i -E "s/versionName \"[^\"]*\"/versionName \"$VER\"/" android/app/build.gradle
+          grep -E 'versionCode|versionName' android/app/build.gradle
+
+      - name: Build release AAB + APK
+        working-directory: android
+        run: ./gradlew bundleRelease assembleRelease
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/bundle/release/app-release.aab \
+             "dist/${APP_SLUG}-${GITHUB_REF_NAME}-unsigned.aab"
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk \
+             "dist/${APP_SLUG}-${GITHUB_REF_NAME}-unsigned.apk" 2>/dev/null \
+            || cp android/app/build/outputs/apk/release/*.apk \
+             "dist/${APP_SLUG}-${GITHUB_REF_NAME}-unsigned.apk"
+          ls -lh dist
+
+      # Optional signing: only runs if the owner has added
+      # ANDROID_KEYSTORE_BASE64 (+ password/alias secrets).
+      - name: Sign AAB (only if keystore secret set)
+        if: env.ANDROID_KEYSTORE_BASE64 != ''
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.keystore
+          jarsigner -keystore /tmp/release.keystore \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -keypass "$ANDROID_KEY_PASSWORD" \
+            "dist/${APP_SLUG}-${GITHUB_REF_NAME}-unsigned.aab" \
+            "$ANDROID_KEY_ALIAS"
+          mv "dist/${APP_SLUG}-${GITHUB_REF_NAME}-unsigned.aab" \
+             "dist/${APP_SLUG}-${GITHUB_REF_NAME}-signed.aab"
+          rm -f /tmp/release.keystore
+
+      # Upload signed AAB to Google Play internal track as draft.
+      # Only runs when PLAY_STORE_SERVICE_ACCOUNT_JSON secret is set.
+      - name: Upload to Google Play (internal, draft)
+        if: env.PLAY_STORE_SERVICE_ACCOUNT_JSON != ''
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_STORE_SERVICE_ACCOUNT_JSON }}
+          packageName: com.zuime.jobproof
+          releaseFiles: dist/*.aab
+          track: internal
+          status: draft
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobproof-android-release
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release with artifacts
+        env:
+          APP_DISPLAY_NAME: JobProof
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ls -lh dist
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$APP_DISPLAY_NAME $TAG" \
+            --notes "Android AAB/APK. Signed + Play internal draft when signing secrets are configured; unsigned fallback otherwise." || \
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+
+# ------------------------------------------------------------------
+# Signing secrets (Settings -> Secrets and variables -> Actions):
+#
+# Android: ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD /
+#   ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD /
+#   PLAY_STORE_SERVICE_ACCOUNT_JSON (Play internal upload)
+#
+# iOS (configured): APP_STORE_CONNECT_API_KEY (.p8 PEM or base64) /
+#   APP_STORE_CONNECT_ISSUER_ID / APP_STORE_CONNECT_KEY_ID /
+#   APPLE_TEAM_ID. Cloud automatic signing creates the distribution
+#   certificate + provisioning profile; no .p12/.mobileprovision
+#   and no local Mac needed (owner is on Windows).
+#   One-time prerequisites in App Store Connect web UI:
+#   - API key role must be App Manager or Admin
+#   - App record created with bundle id (caller package_name)
+#   - Paid/free agreements accepted; IAP created for $14.99 unlock
+# ------------------------------------------------------------------
